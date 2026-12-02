@@ -1,4 +1,4 @@
-tradingview-screener==3.2.2
+https://files.pythonhosted.org/packages/78/f9/4a19f4eb7fc69dd4e41f8855761854bde511c1342124815af8815fc08e11/tradingview_screener-3.2.2-py3-none-any.whl
 requests
 yfinance
 pandas
