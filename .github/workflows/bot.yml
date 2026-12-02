@@ -24,10 +24,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip config list -v
-          echo "PIP_INDEX_URL=$PIP_INDEX_URL"
-          echo "PIP_EXTRA_INDEX_URL=$PIP_EXTRA_INDEX_URL"
-          python -m pip index versions tradingview-screener --index-url https://pypi.org/simple/ -vv
+          pip install -r requirements.txt
 
       - name: Run Bot
         env:
