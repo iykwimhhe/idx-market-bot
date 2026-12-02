@@ -1,4 +1,4 @@
-tradingview-screener==3.2.2
+tradingview-screener
 requests
 yfinance
 pandas
