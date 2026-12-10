@@ -368,6 +368,17 @@ def format_traded_billions(row: pd.Series) -> float:
     return (float(row["close"]) * float(row["volume"])) / 1_000_000_000
 
 
+def format_mover_row(index: int, row: pd.Series) -> str:
+    name = str(row["name"])[:6].ljust(6)
+    traded = format_traded_billions(row)
+    return (
+        f"{index:>2}. {name} "
+        f"{row['close']:>7,.0f} "
+        f"{row['change']:>+6.2f}% "
+        f"{traded:>6.1f}B\n"
+    )
+
+
 main_message = (
     f"📊 IDX MARKET UPDATE\n"
     f"{today_str}\n"
@@ -382,78 +393,50 @@ for sector, chg in sector_perf.items():
         continue
     arrow = "🟢" if chg > 0 else "🔴"
     sector_name = str(sector)[:18].ljust(18)
-    main_message += f"{arrow} {sector_name} {chg:>6.2f}%\n"
+    main_message += f"{arrow} {sector_name} {chg:>+6.2f}%\n"
 
 main_message += "\n🔥 TOP GAINERS\n━━━━━━━━━━━━━━━━\n"
 for i, (_, row) in enumerate(gainers_df.iterrows(), start=1):
-    name = str(row["name"])[:6].ljust(6)
-    traded = format_traded_billions(row)
-    main_message += (
-        f"{i:>2}. {name} "
-        f"{row['close']:>7,.0f} "
-        f"{row['change']:>6.2f}% "
-        f"Rp{traded:>7.1f}B\n"
-    )
+    main_message += format_mover_row(i, row)
 
 main_message += "\n🩸 TOP LOSERS\n━━━━━━━━━━━━━━━━\n"
 for i, (_, row) in enumerate(losers_df.iterrows(), start=1):
-    name = str(row["name"])[:6].ljust(6)
-    traded = format_traded_billions(row)
-    main_message += (
-        f"{i:>2}. {name} "
-        f"{row['close']:>7,.0f} "
-        f"{row['change']:>6.2f}% "
-        f"Rp{traded:>7.1f}B\n"
-    )
+    main_message += format_mover_row(i, row)
 
 main_message += "\n💰 TOP VALUE\n━━━━━━━━━━━━━━━━\n"
 for i, (_, row) in enumerate(value_df.iterrows(), start=1):
-    name = str(row["name"])[:6].ljust(6)
-    traded = format_traded_billions(row)
-    main_message += (
-        f"{i:>2}. {name} "
-        f"{row['close']:>7,.0f} "
-        f"Rp{traded:>7.1f}B "
-        f"{row['change']:>6.2f}%\n"
-    )
+    main_message += format_mover_row(i, row)
 
 
 # ====================================
 # BUILD STOCHASTIC SIGNALS MESSAGE
 # ====================================
 
+def format_stoch_row(index: int, stock: dict) -> str:
+    name = stock["name"][:6].ljust(6)
+    traded = stock["transaction_value"] / 1_000_000_000
+    return (
+        f"{index:>2}. {name} "
+        f"{stock['close']:>7,.0f} "
+        f"{stock['change']:>+6.2f}% "
+        f"{traded:>6.1f}B "
+        f"K{stock['k']:>5.2f}\n"
+    )
+
+
 stoch_message = "⚡ STOCHASTIC GOLDEN CROSS 10,5,5\n━━━━━━━━━━━━━━━━\n"
 if not stoch_signals:
     stoch_message += "No signal today.\n"
 else:
     for i, stock in enumerate(stoch_signals, start=1):
-        name = stock["name"][:6].ljust(6)
-        traded = stock["transaction_value"] / 1_000_000_000
-        stoch_message += (
-            f"{i:>2}. "
-            f"{name:<5} "
-            f"Rp{stock['close']:>6,.0f} "
-            f"{stock['change']:>6.2f}% "
-            f"{traded:>5.1f}B "
-            f"K{stock['k']:>5.2f}\n"
-        )
+        stoch_message += format_stoch_row(i, stock)
 
 stoch_message += "\n🔻 STOCHASTIC OVERSOLD 10,5,5\n━━━━━━━━━━━━━━━━\n"
 if not oversold_signals:
     stoch_message += "No signal today.\n"
 else:
     for i, stock in enumerate(oversold_signals, start=1):
-        name = stock["name"][:6].ljust(6)
-        traded = stock["transaction_value"] / 1_000_000_000
-        stoch_message += (
-            f"{i:>2}. "
-            f"{name:<5} "
-            f"Rp{stock['close']:>6,.0f} "
-            f"{stock['change']:>6.2f}% "
-            f"{traded:>5.1f}B "
-            f"K{stock['k']:>5.2f}\n"
-        )
-
+        stoch_message += format_stoch_row(i, stock)
 
 # ====================================
 # OUTPUT & SEND
