@@ -595,7 +595,7 @@ for start in range(0, len(tickers), BATCH_SIZE):
 
             # ====================================
             # STOCHASTIC OVERSOLD
-            # K < 20, D < 20, K < D
+            # K < 20, D < 40, K < D
             # Minimum traded value: Rp1 Billion
             # ====================================
 
