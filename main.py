@@ -602,7 +602,7 @@ for start in range(0, len(tickers), BATCH_SIZE):
             if (
                 transaction_value >= 1_000_000_000
                 and today_k < 20
-                and today_d < 20
+                and today_d < 40
                 and today_k < today_d
             ):
                 oversold_signals.append({
