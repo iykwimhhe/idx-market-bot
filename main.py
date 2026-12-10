@@ -1,5 +1,6 @@
 import html
 import os
+import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -17,7 +18,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
 
 
-def send_telegram(message: str) -> None:
+def send_telegram(message: str, retries: int = 3, backoff: float = 3.0) -> None:
     if not BOT_TOKEN or not CHAT_ID:
         print("Missing BOT_TOKEN or CHAT_ID environment variables.")
         return
@@ -31,10 +32,43 @@ def send_telegram(message: str) -> None:
         "parse_mode": "HTML",
     }
 
-    response = requests.post(url, data=payload, timeout=15)
-    print(f"Telegram status: {response.status_code}")
-    if not response.ok:
-        print(response.text)
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.post(url, data=payload, timeout=15)
+            print(f"Telegram status: {response.status_code}")
+            if response.ok:
+                return
+            print(f"Telegram error response: {response.text}")
+        except requests.RequestException as e:
+            print(f"Telegram send attempt {attempt}/{retries} failed: {e}")
+
+        if attempt < retries:
+            time.sleep(backoff * attempt)
+
+
+def yf_download_with_retry(tickers, period: str, retries: int = 3, backoff: float = 3.0) -> pd.DataFrame:
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            data = yf.download(
+                tickers,
+                period=period,
+                interval="1d",
+                auto_adjust=False,
+                progress=False,
+                group_by="ticker",
+                threads=True,
+            )
+            if data is not None and not data.empty:
+                return data
+            raise ValueError("Empty DataFrame returned by yfinance")
+        except Exception as e:
+            last_error = e
+            print(f"yfinance download attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(backoff * attempt)
+
+    raise RuntimeError(f"yfinance download failed after {retries} attempts: {last_error}")
 
 
 # ====================================
@@ -84,15 +118,7 @@ def get_active_tickers(tickers: list[str], market_date) -> set[str] | None:
     yahoo_tickers = [f"{ticker}.JK" for ticker in tickers]
 
     try:
-        data = yf.download(
-            yahoo_tickers,
-            period="5d",
-            interval="1d",
-            auto_adjust=False,
-            progress=False,
-            group_by="ticker",
-            threads=True,
-        )
+        data = yf_download_with_retry(yahoo_tickers, period="5d")
 
         active_tickers = set()
         batch_len = len(yahoo_tickers)
@@ -128,17 +154,25 @@ def get_active_tickers(tickers: list[str], market_date) -> set[str] | None:
 
 print("Getting IHSG...")
 
-ihsg = yf.Ticker("^JKSE")
-hist = ihsg.history(period="5d").dropna()
+ihsg_hist = pd.DataFrame()
+for attempt in range(1, 4):
+    try:
+        ihsg_hist = yf.Ticker("^JKSE").history(period="5d").dropna()
+        if len(ihsg_hist) >= 2:
+            break
+    except Exception as e:
+        print(f"IHSG fetch attempt {attempt}/3 failed: {e}")
+    if attempt < 3:
+        time.sleep(3.0 * attempt)
 
-if len(hist) < 2:
+if len(ihsg_hist) < 2:
     print("IHSG data not sufficient.")
     raise SystemExit
 
-prev_close = float(hist["Close"].iloc[-2])
-today_close = float(hist["Close"].iloc[-1])
+prev_close = float(ihsg_hist["Close"].iloc[-2])
+today_close = float(ihsg_hist["Close"].iloc[-1])
 ihsg_change = ((today_close - prev_close) / prev_close) * 100
-market_date = hist.index[-1].date()
+market_date = ihsg_hist.index[-1].date()
 
 
 # ====================================
@@ -147,22 +181,38 @@ market_date = hist.index[-1].date()
 
 print("Fetching full IDX snapshot from TradingView...")
 
-_, market_df = (
-    Query()
-    .set_markets("indonesia")
-    .select(
-        "name",
-        "close",
-        "change",
-        "volume",
-        "Value.Traded",
-        "sector",
-    )
-    .limit(1500)
-    .get_scanner_data()
-)
+market_df = pd.DataFrame()
+for attempt in range(1, 4):
+    try:
+        _, market_df = (
+            Query()
+            .set_markets("indonesia")
+            .select(
+                "name",
+                "close",
+                "change",
+                "volume",
+                "Value.Traded",
+                "sector",
+            )
+            .limit(1500)
+            .get_scanner_data()
+        )
+        if not market_df.empty:
+            break
+    except Exception as e:
+        print(f"TradingView fetch attempt {attempt}/3 failed: {e}")
+    if attempt < 3:
+        time.sleep(3.0 * attempt)
+
+if market_df.empty:
+    print("Failed to fetch TradingView market snapshot.")
+    raise SystemExit
 
 market_df = market_df.dropna(subset=["name", "close", "change"]).drop_duplicates(subset=["name"])
+
+# Total IDX Turnover (in Trillions)
+total_turnover_t = market_df["Value.Traded"].fillna(0).sum() / 1_000_000_000_000
 
 # 1. Sector Performance
 sector_perf = (
@@ -227,10 +277,10 @@ else:
 
 
 # ====================================
-# STOCHASTIC GOLDEN CROSS & OVERSOLD (10,5,5)
+# STOCHASTIC & UNUSUAL VOLUME SCAN
 # ====================================
 
-print("Scanning Stochastic 10,5,5...")
+print("Scanning Stochastic 10,5,5 & Unusual Volume...")
 
 liquid_df = market_df.dropna(subset=["Value.Traded"])
 liquid_df = liquid_df[liquid_df["Value.Traded"] >= 250_000_000]
@@ -249,6 +299,7 @@ tickers = [f"{symbol}.JK" for symbol in symbols]
 
 stoch_signals = []
 oversold_signals = []
+volume_breakouts = []
 
 BATCH_SIZE = 50
 
@@ -257,23 +308,15 @@ for start in range(0, len(tickers), BATCH_SIZE):
     batch_len = len(batch_tickers)
 
     print(
-        f"Downloading Stochastic data "
+        f"Downloading batch data "
         f"{start + 1}-{min(start + BATCH_SIZE, len(tickers))} "
         f"of {len(tickers)}..."
     )
 
     try:
-        batch_data = yf.download(
-            batch_tickers,
-            period="3mo",
-            interval="1d",
-            progress=False,
-            auto_adjust=False,
-            group_by="ticker",
-            threads=True,
-        )
+        batch_data = yf_download_with_retry(batch_tickers, period="3mo")
     except Exception as e:
-        print(f"Batch download failed: {e}")
+        print(f"Batch download failed after retries: {e}")
         continue
 
     for yahoo_ticker in batch_tickers:
@@ -283,13 +326,44 @@ for start in range(0, len(tickers), BATCH_SIZE):
             data = extract_ticker_df(batch_data, yahoo_ticker, batch_len).dropna(how="all")
             data = data[data["Volume"] > 0].copy()
 
-            if data.empty or len(data) < 20:
+            if data.empty or len(data) < 21:
                 continue
 
             # Ensure the signal is from the active market session, not a stale candle
             if data.index[-1].date() != market_date:
                 continue
 
+            tv_data = tradingview_data.get(symbol)
+            if tv_data is None:
+                continue
+
+            transaction_value = tv_data["value_traded"]
+            price = tv_data["close"]
+            price_change = tv_data["change"]
+
+            # ------------------------------------
+            # UNUSUAL VOLUME BREAKOUT (>= 2.5x 20D Avg, >= 5B Turnover)
+            # ------------------------------------
+            prior_20d_avg_vol = float(data["Volume"].iloc[-21:-1].mean())
+            today_vol = float(data["Volume"].iloc[-1])
+
+            if (
+                prior_20d_avg_vol > 0
+                and transaction_value >= 5_000_000_000
+            ):
+                rvol = today_vol / prior_20d_avg_vol
+                if rvol >= 2.5:
+                    volume_breakouts.append({
+                        "name": symbol,
+                        "close": price,
+                        "change": price_change,
+                        "transaction_value": transaction_value,
+                        "rvol": rvol,
+                    })
+
+            # ------------------------------------
+            # STOCHASTIC 10,5,5
+            # ------------------------------------
             high = data["High"]
             low = data["Low"]
             close = data["Close"]
@@ -312,14 +386,6 @@ for start in range(0, len(tickers), BATCH_SIZE):
             yesterday_k = float(valid_k.iloc[-2])
             yesterday_d = float(valid_d.iloc[-2])
 
-            tv_data = tradingview_data.get(symbol)
-            if tv_data is None:
-                continue
-
-            transaction_value = tv_data["value_traded"]
-            price = tv_data["close"]
-            price_change = tv_data["change"]
-
             # Actual Golden Cross (K <= 35)
             if (
                 yesterday_k <= yesterday_d
@@ -335,7 +401,7 @@ for start in range(0, len(tickers), BATCH_SIZE):
                     "d": today_d,
                 })
 
-            # Stochastic Oversold (K < 20, D < 40, K < D, >= Rp 1B traded)
+            # Stochastic Oversold (K < 20, D < 40, K < D, >= 1B traded)
             if (
                 transaction_value >= 1_000_000_000
                 and today_k < 20
@@ -356,6 +422,7 @@ for start in range(0, len(tickers), BATCH_SIZE):
 
 stoch_signals = sorted(stoch_signals, key=lambda x: x["k"])[:20]
 oversold_signals = sorted(oversold_signals, key=lambda x: x["k"])[:20]
+volume_breakouts = sorted(volume_breakouts, key=lambda x: x["rvol"], reverse=True)[:15]
 
 
 # ====================================
@@ -383,7 +450,8 @@ main_message = (
     f"📊 IDX MARKET UPDATE\n"
     f"{today_str}\n"
     f"Run: {run_time}\n\n"
-    f"IHSG : {today_close:,.2f} ({ihsg_change:+.2f}%)\n\n"
+    f"IHSG     : {today_close:,.2f} ({ihsg_change:+.2f}%)\n"
+    f"Turnover : {total_turnover_t:,.2f}T\n\n"
     f"{breadth_message}"
     f"SECTORS\n"
 )
@@ -409,7 +477,7 @@ for i, (_, row) in enumerate(value_df.iterrows(), start=1):
 
 
 # ====================================
-# BUILD STOCHASTIC SIGNALS MESSAGE
+# BUILD TECHNICAL SIGNALS MESSAGE
 # ====================================
 
 def format_stoch_row(index: int, stock: dict) -> str:
@@ -421,6 +489,18 @@ def format_stoch_row(index: int, stock: dict) -> str:
         f"{stock['change']:>+6.2f}% "
         f"{traded:>6.1f}B "
         f"K{stock['k']:>5.2f}\n"
+    )
+
+
+def format_volume_row(index: int, stock: dict) -> str:
+    name = stock["name"][:6].ljust(6)
+    traded = stock["transaction_value"] / 1_000_000_000
+    return (
+        f"{index:>2}. {name} "
+        f"{stock['close']:>7,.0f} "
+        f"{stock['change']:>+6.2f}% "
+        f"{traded:>6.1f}B "
+        f"{stock['rvol']:>4.1f}x\n"
     )
 
 
@@ -437,6 +517,14 @@ if not oversold_signals:
 else:
     for i, stock in enumerate(oversold_signals, start=1):
         stoch_message += format_stoch_row(i, stock)
+
+stoch_message += "\n🔊 UNUSUAL VOLUME (>=2.5x)\n━━━━━━━━━━━━━━━━\n"
+if not volume_breakouts:
+    stoch_message += "No signal today.\n"
+else:
+    for i, stock in enumerate(volume_breakouts, start=1):
+        stoch_message += format_volume_row(i, stock)
+
 
 # ====================================
 # OUTPUT & SEND
